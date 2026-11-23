@@ -29,3 +29,30 @@ def test_split_experts_matches_fused_moe():
 def test_groups_cover_every_expert_linear_once():
     names = [n for g in groups(32) for n in g]
     assert len(names) == len(set(names)) == 4 + 3 * 32
+
+
+def test_fit_real_batches_match_accumulation():
+    import copy
+
+    from colab.nanoquant_moe import _fit
+
+    class Block(torch.nn.Module):  # forward(x, **kwargs) -> tupla, como un bloque decoder
+        def __init__(self):
+            super().__init__()
+            self.a, self.b = torch.nn.Linear(6, 12), torch.nn.Linear(12, 6)
+
+        def forward(self, x, **kwargs):
+            return (self.b(F.silu(self.a(x))),)
+
+    g = torch.Generator().manual_seed(1)
+    x, y, imp = torch.randn(10, 5, 6, generator=g), torch.randn(10, 5, 6, generator=g), torch.rand(6, generator=g)
+    torch.manual_seed(0)
+    blocks = [Block(), None]
+    blocks[1] = copy.deepcopy(blocks[0])
+    w0 = blocks[0].a.weight.detach().clone()
+    for blk, micro in zip(blocks, (1, 4)):  # 10 muestras: el último lote queda de 2, como en NanoQuant
+        opt = torch.optim.AdamW(blk.parameters(), lr=1e-2, weight_decay=0)
+        _fit(blk, opt, 1e-6, x, y, imp, {}, batch_size=4, epochs=3, seed=0, micro=micro)
+    for p, q in zip(*(b.parameters() for b in blocks)):
+        assert torch.allclose(p, q, atol=1e-5)
+    assert not torch.allclose(blocks[0].a.weight, w0)  # el ajuste movió los pesos

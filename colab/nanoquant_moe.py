@@ -104,10 +104,69 @@ def patch_nanoquant():
     I._online_clipping_hook, I._calculate_loss = hook, loss
 
 
+def _fit(block, optimizer, eta_min, x, y, imp, kwargs, batch_size, epochs, seed, micro=None):
+    """Bucle de tune_nonfact y tune_fact de NanoQuant (Samsung, Apache 2.0) con lotes reales de `micro` muestras.
+    NanoQuant hace un forward por muestra y acumula gradientes: con micro = batch_size (el default) los pasos del
+    optimizador son los mismos, pero con un forward por lote."""
+    micro = micro or batch_size
+    assert batch_size % micro == 0
+    torch.manual_seed(seed)  # el orden de randperm de set_seed de NanoQuant
+    n = x.shape[0]
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=math.ceil(n / batch_size) * epochs,
+                                                       eta_min=eta_min)
+    for _ in range(epochs):
+        order = torch.randperm(n, device="cpu", dtype=torch.long)
+        for i in range(0, n, micro):
+            idx = order[i:i + micro].to(x.device)
+            out = block(x[idx], **kwargs)[0]
+            ((out.float() - y[idx].float()).square() * imp).sum().div(batch_size).backward()
+            if (i + micro) % batch_size == 0 or i + micro >= n:
+                optimizer.step()
+                sched.step()
+                optimizer.zero_grad(set_to_none=True)
+
+
+@torch.enable_grad()
+def tune_nonfact_b(block, x, y, imp, kwargs, cfg):
+    from nanoquant.optimi import AdamW
+
+    params = [m.weight for m in block.modules() if isinstance(m, nn.Linear)]
+    for p in params:
+        p.requires_grad = True
+    _fit(block, AdamW(params, lr=cfg["nonfact_lr"], weight_decay=0), 1e-4 * cfg["nonfact_lr"], x, y, imp, kwargs,
+         cfg["nonfact_batch_size"], cfg["nonfact_epochs"], cfg["seed"])
+    for p in params:
+        p.requires_grad = False
+    block.zero_grad(set_to_none=True)
+
+
+@torch.enable_grad()
+def tune_fact_b(block, target, x, y, imp, kwargs, cfg):
+    from nanoquant.core.compress_block import get_param_group_config
+    from nanoquant.optimi import AdamW
+
+    groups = get_param_group_config(block, binary_lr=cfg["fact_binary_lr"], scale_lr=cfg["fact_scale_lr"],
+                                    bias_lr=cfg["fact_bias_lr"])
+    _fit(block, AdamW(groups, weight_decay=0), 1e-4 * cfg["fact_scale_lr"], x, y, imp, kwargs,
+         cfg["fact_batch_size"], cfg["fact_epochs"], cfg["seed"])
+    target.finalize()
+
+
+@torch.no_grad()
+def check_batched(block, x, kwargs, n=4):
+    """Los lotes reales necesitan que los kwargs cacheados con lote 1 (máscara, RoPE) se difundan a n muestras."""
+    ref = torch.cat([block(x[j:j + 1], **kwargs)[0] for j in range(n)]).float()
+    err = ((block(x[:n], **kwargs)[0].float() - ref).norm() / ref.norm()).item()
+    print(f"error relativo lote real contra muestra por muestra: {err:.2e}", flush=True)
+    assert err < 1e-2, err
+    return err
+
+
 @torch.no_grad()
 def compress_blocks(model, fp_model, dataloader, cfg, n_blocks):
-    """Copia de nanoquant.core.compress_model.compress_block_recon (Samsung, Apache 2.0) con ajuste por grupo."""
-    from nanoquant.core.compress_block import factorize_and_replace, tune_fact, tune_nonfact
+    """Copia de nanoquant.core.compress_model.compress_block_recon (Samsung, Apache 2.0) con ajuste por grupo
+    y lotes reales."""
+    from nanoquant.core.compress_block import factorize_and_replace
     from nanoquant.utils.load_utils import cache_inputs_and_kwargs
     from nanoquant.utils.utils import calculate_ranks, cleanup_memory, find_layers, set_seed
 
@@ -139,12 +198,14 @@ def compress_blocks(model, fp_model, dataloader, cfg, n_blocks):
         sub = find_layers(q_block)
         imp = torch.stack([sub[f"block_sparse_moe.output_linear.down.{e}"].o_norm for e in range(E)]).mean(0).to(dev)
         x, y = compressed_inputs.to(dev), target.to(dev)
+        if i == 0:
+            check_batched(q_block, x, kwargs)
         for g in grps:
             if cfg["tune_nonfact"]:
-                tune_nonfact(q_block, x, y, imp, kwargs, cfg)
+                tune_nonfact_b(q_block, x, y, imp, kwargs, cfg)
             lins = [factorize_and_replace(q_block, name, ranks[f"{i}.{name}"], cfg)[0] for name in g]
             if cfg["tune_fact"]:
-                tune_fact(q_block, _Finalize(lins), x, y, imp, kwargs, cfg)
+                tune_fact_b(q_block, _Finalize(lins), x, y, imp, kwargs, cfg)
             cleanup_memory()
         fp_blocks[i] = fp_block.cpu()
         original_inputs = target
@@ -195,6 +256,44 @@ def run(args, solo_init, log):
             "stats_con_nan": nan, "rangos_bloque0": rangos}
 
 
+VARIANTES = (("g0.4", 0.4, 1), ("g0.2", 0.2, 1), ("g0.6", 0.6, 1), ("g0.4_fact4", 0.4, 4))  # nombre, shrinkage, fact_batch_size
+
+
+def sweep(args, log):
+    """Ticket 09: estadísticas una sola vez; por variante, un modelo nuevo con los N primeros bloques comprimidos,
+    sin la fase global de KD. El shrinkage se aplica después de juntar las estadísticas."""
+    from nanoquant.core.importance import collect_stats, get_shrunk_stats, register_stats
+    from nanoquant.modules.hub import NanoQuantConfigDataclass
+    from nanoquant.utils.data_utils import get_calib_loader, get_test_loaders, prepare_dataset
+    from nanoquant.utils.eval_utils import evaluate_ppl
+    from nanoquant.utils.load_utils import load_tokenizer
+    from nanoquant.utils.utils import cleanup_memory
+
+    base = NanoQuantConfigDataclass(model_id=MODEL, bits=args.bits, seed=args.semilla, seqlen=SEQ,
+                                    tune_model=False).to_dict()
+    fp_model = load_granite()
+    _, test = get_test_loaders("wikitext2", seqlen=SEQ, model_name=MODEL)
+    log["ppl_base"] = evaluate_ppl(fp_model, test, "cuda", "wikitext2", None, verbose=False)
+    log["nll_ventanas_base"] = nll_per_window(fp_model, test)
+    fp_model.cpu()
+    dataloader = get_calib_loader(prepare_dataset(MODEL, base), load_tokenizer(MODEL), base["num_calib_samples"],
+                                  base["seed"], SEQ)
+    t0 = time.time()
+    stats = collect_stats(load_granite(), dataloader, "cuda", strategy=base["calib_strategy"])
+    log["seg_estadisticas"] = time.time() - t0
+    for nombre, gamma, fact_bs in VARIANTES:
+        cfg = base | {"calib_shrinkage": gamma, "fact_batch_size": fact_bs}
+        model = register_stats(load_granite(), get_shrunk_stats(stats, shrinkage=gamma))
+        model, secs, _ = compress_blocks(model, fp_model, dataloader, cfg, args.bloques)
+        log[nombre] = {"shrinkage": gamma, "fact_batch_size": fact_bs, "seg_por_bloque": secs,
+                       "ppl": evaluate_ppl(model, test, "cuda", "wikitext2", None, verbose=False),
+                       "nll_ventanas": nll_per_window(model, test)}
+        print(nombre, log[nombre]["ppl"], [round(s) for s in secs], flush=True)
+        json.dump(log, open(args.salida, "w"), indent=1)
+        del model
+        cleanup_memory()
+
+
 @torch.no_grad()
 def nll_per_window(model, testenc):
     """NLL sumada por ventana, con las ventanas de evaluate_ppl: la regla 2 hace bootstrap pareado sobre ellas."""
@@ -214,10 +313,13 @@ def main():
     ap.add_argument("--bits", type=float, default=1.0)
     ap.add_argument("--bloques", type=int, default=24)
     ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--barrido", action="store_true", help="ticket 09: las VARIANTES sobre los N primeros bloques")
     args = ap.parse_args()
     patch_nanoquant()
     ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
     log = {"config": vars(args) | {"modelo": MODEL, "nanoquant": "a9e0a43"}, "ram_vm_gb": round(ram, 1)}
+    if args.barrido:
+        return sweep(args, log)
     modos = [("completo", False)] + ([("solo_init", True)] if args.bloques < 24 else [])
     for nombre, solo_init in modos:
         log[nombre] = run(args, solo_init, log)
