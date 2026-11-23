@@ -13,6 +13,7 @@ sin la fase global de KD, y mide tiempo y perplejidad.
 
 import argparse
 import json
+import math
 import os
 import time
 
@@ -171,6 +172,7 @@ def run(args, solo_init, log):
     _, test = get_test_loaders("wikitext2", seqlen=SEQ, model_name=MODEL)
     if "ppl_base" not in log:
         log["ppl_base"] = evaluate_ppl(fp_model, test, "cuda", "wikitext2", None, verbose=False)
+        log["nll_ventanas_base"] = nll_per_window(fp_model, test)
         fp_model.cpu()
     dataloader = get_calib_loader(prepare_dataset(MODEL, cfg), load_tokenizer(MODEL), cfg["num_calib_samples"],
                                   cfg["seed"], SEQ)
@@ -186,9 +188,24 @@ def run(args, solo_init, log):
         model = compress_model_recon(model, fp_model, dataloader, cfg)
         t_kd = time.time() - t0
     ppl = evaluate_ppl(model, test, "cuda", "wikitext2", None, verbose=False)
+    nll = nll_per_window(model, test)
+    print(f"ppl NanoQuant {ppl:.3f} | ppl de nll_per_window {math.exp(sum(nll) / (len(nll) * (SEQ - 1))):.3f}")
     rangos = {k: v for k, v in ranks.items() if k.startswith("0.") and ("self_attn" in k or k.endswith(".0"))}
-    return {"ppl": ppl, "seg_estadisticas": t_stats, "seg_por_bloque": secs, "seg_kd": t_kd, "stats_con_nan": nan,
-            "rangos_bloque0": rangos}
+    return {"ppl": ppl, "nll_ventanas": nll, "seg_estadisticas": t_stats, "seg_por_bloque": secs, "seg_kd": t_kd,
+            "stats_con_nan": nan, "rangos_bloque0": rangos}
+
+
+@torch.no_grad()
+def nll_per_window(model, testenc):
+    """NLL sumada por ventana, con las ventanas de evaluate_ppl: la regla 2 hace bootstrap pareado sobre ellas."""
+    ids = testenc.input_ids if hasattr(testenc, "input_ids") else testenc
+    model.to("cuda").eval()
+    out = []
+    for i in range(ids.numel() // SEQ):
+        x = ids[:, i * SEQ:(i + 1) * SEQ].to("cuda")
+        logits = model(x).logits[0, :-1].float()
+        out.append(float(F.cross_entropy(logits, x[0, 1:], reduction="sum")))
+    return out
 
 
 def main():
