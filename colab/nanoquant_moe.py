@@ -53,6 +53,17 @@ def unfuse(model):
     return model
 
 
+def load_granite():
+    """En lugar de nanoquant.utils.load_utils.load_model, que pasa dtype= y transformers 4.51.3 espera torch_dtype=."""
+    from transformers import AutoModelForCausalLM
+
+    m = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.bfloat16, attn_implementation="sdpa",
+                                             low_cpu_mem_usage=True, device_map={"": "cpu"})
+    m.config.use_cache = False
+    m.seqlen = SEQ  # NanoQuant lee model.seqlen para el tamaño de las entradas y de las ventanas de evaluación
+    return unfuse(m)
+
+
 def groups(E):
     att = [[f"self_attn.{p}"] for p in ("q_proj", "v_proj", "o_proj", "k_proj")]  # orden de NanoQuant
     exp = [[f"block_sparse_moe.input_linear.{p}.{e}" for e in range(E)] for p in ("gate", "up")]
@@ -151,14 +162,12 @@ def run(args, solo_init, log):
     from nanoquant.modules.hub import NanoQuantConfigDataclass
     from nanoquant.utils.data_utils import get_calib_loader, get_test_loaders, prepare_dataset
     from nanoquant.utils.eval_utils import evaluate_ppl
-    from nanoquant.utils.load_utils import load_model, load_tokenizer
+    from nanoquant.utils.load_utils import load_tokenizer
 
     cfg = NanoQuantConfigDataclass(model_id=MODEL, bits=args.bits, seed=args.semilla, seqlen=SEQ,
                                    tune_nonfact=not solo_init, tune_fact=not solo_init,
                                    tune_model=not solo_init and args.bloques == 24).to_dict()
-    model, fp_model = (unfuse(load_model(MODEL, SEQ)) for _ in range(2))
-    for m in (model, fp_model):
-        m.seqlen = SEQ  # load_model deja el máximo del config (4096) si no hace falta agrandarlo
+    model, fp_model = load_granite(), load_granite()
     _, test = get_test_loaders("wikitext2", seqlen=SEQ, model_name=MODEL)
     if "ppl_base" not in log:
         log["ppl_base"] = evaluate_ppl(fp_model, test, "cuda", "wikitext2", None, verbose=False)
