@@ -71,6 +71,7 @@ class _Finalize:
 
 
 def patch_nanoquant():
+    import nanoquant.modules  # noqa: F401  primero, como main.py: importar core antes rompe por import circular
     from nanoquant.core import compress_model as CM, importance as I
     from nanoquant.utils import load_utils as L, utils as U
 
@@ -147,7 +148,7 @@ def compress_blocks(model, fp_model, dataloader, cfg, n_blocks):
 def run(args, solo_init, log):
     from nanoquant.core.compress_model import compress_model_recon
     from nanoquant.core.importance import collect_stats, get_shrunk_stats, register_stats
-    from nanoquant.modules.quant_config import NanoQuantConfigDataclass
+    from nanoquant.modules.hub import NanoQuantConfigDataclass
     from nanoquant.utils.data_utils import get_calib_loader, get_test_loaders, prepare_dataset
     from nanoquant.utils.eval_utils import evaluate_ppl
     from nanoquant.utils.load_utils import load_model, load_tokenizer
