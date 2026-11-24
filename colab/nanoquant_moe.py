@@ -12,6 +12,7 @@ sin la fase global de KD, y mide tiempo y perplejidad.
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -152,14 +153,26 @@ def tune_fact_b(block, target, x, y, imp, kwargs, cfg):
     target.finalize()
 
 
+def _fp32(v):
+    if torch.is_tensor(v):
+        return v.float() if v.is_floating_point() else v
+    return tuple(map(_fp32, v)) if isinstance(v, tuple) else v
+
+
 @torch.no_grad()
 def check_batched(block, x, kwargs, n=4):
-    """Los lotes reales necesitan que los kwargs cacheados con lote 1 (máscara, RoPE) se difundan a n muestras."""
-    ref = torch.cat([block(x[j:j + 1], **kwargs)[0] for j in range(n)]).float()
-    err = ((block(x[:n], **kwargs)[0].float() - ref).norm() / ref.norm()).item()
-    print(f"error relativo lote real contra muestra por muestra: {err:.2e}", flush=True)
-    assert err < 1e-2, err
-    return err
+    """Los lotes reales necesitan que los kwargs cacheados con lote 1 (máscara, RoPE) se difundan a n muestras.
+    Se compara en una copia fp32: en bf16 el lote cambia el orden de las sumas y algunos tokens cambian de experto
+    (la primera corrida midió 1,6e-2 en bf16). Un error de difusión da un error de orden 1 también en fp32."""
+    def err(blk, xs, kw):
+        ref = torch.cat([blk(xs[j:j + 1], **kw)[0] for j in range(n)]).float()
+        return ((blk(xs, **kw)[0].float() - ref).norm() / ref.norm()).item()
+
+    e16 = err(block, x[:n], kwargs)
+    e32 = err(copy.deepcopy(block).float(), x[:n].float(), {k: _fp32(v) for k, v in kwargs.items()})
+    print(f"error relativo lote real contra muestra por muestra: bf16 {e16:.2e}, fp32 {e32:.2e}", flush=True)
+    assert e32 < 1e-3, e32
+    return e32
 
 
 @torch.no_grad()

@@ -56,3 +56,27 @@ def test_fit_real_batches_match_accumulation():
     for p, q in zip(*(b.parameters() for b in blocks)):
         assert torch.allclose(p, q, atol=1e-5)
     assert not torch.allclose(blocks[0].a.weight, w0)  # el ajuste movió los pesos
+
+
+def test_check_batched_catches_samples_mixing():
+    import pytest
+
+    from colab.nanoquant_moe import check_batched
+
+    class Ok(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(6, 6)
+
+        def forward(self, x, **kwargs):
+            return (self.lin(x) * kwargs["scale"][0],)
+
+    class Mixes(Ok):  # mezcla muestras del lote, como un kwarg que no se difunde bien
+        def forward(self, x, **kwargs):
+            return (self.lin(x) - self.lin(x).mean(0, keepdim=True),)
+
+    x = torch.randn(4, 5, 6).to(torch.bfloat16)
+    kw = {"scale": (torch.ones(1, 5, 1, dtype=torch.bfloat16),)}
+    assert check_batched(Ok().to(torch.bfloat16), x, kw) < 1e-3
+    with pytest.raises(AssertionError):
+        check_batched(Mixes().to(torch.bfloat16), x, kw)
