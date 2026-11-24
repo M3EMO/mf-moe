@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 from torch import nn
 
-from mf_moe.model import PAD, moe, routers
+from mf_moe.model import moe, router_valid, routers
 
 CRITERIA = ("salidas", "pesos", "ambas")
 
@@ -132,7 +132,7 @@ class Merger:
         with torch.no_grad():
             model.model(input_ids=calib_ids)  # sin la cabeza: los logits de 32 secuencias de Granite ocupan GB
         model.train()
-        valid = (calib_ids != PAD).reshape(-1)
+        valid = router_valid(model, calib_ids)
         hidden = [r.last[0][valid].float() if self.layers is None or i in self.layers else None
                   for i, r in enumerate(rs)]  # fmt: skip
         for r, w in zip(rs, was):

@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import random
 from dataclasses import asdict, astuple, dataclass
-
 from functools import partial
+
+import torch
 
 from mf_moe import tree
 from mf_moe.division import Divider, resize
-from mf_moe.lifelong import Lifelong
+from mf_moe.hnet import boundaries, build_hnet
+from mf_moe.lifelong import Lifelong, freeze_rows
 from mf_moe.merging import Merger
-from mf_moe.model import build, routers
+from mf_moe.model import PAD, build, moe, router_valid, routers
 from mf_moe.resume import apply_state, read_state, rng_state, save_state, set_rng_state
 from mf_moe.tasks import TASKS, Example, eval_set
 from mf_moe.train import accuracy, adamw, encode, sample, train_until
@@ -43,6 +45,8 @@ class Condition:
     merge_align: bool = False  # alinea las neuronas por permutación antes de promediar
     tree: bool = False  # router en árbol y división por mitosis con partición (ticket 13)
     freeze_old: bool = False  # en la mitosis, la hija vieja queda congelada
+    hnet: bool = False  # el MoE corre sobre los chunks dinámicos de H-Net, no sobre bytes (ticket 16)
+    consolidate: int = 0  # al cerrar cada tarea congela los k expertos que más eligió en ella (ticket 16, brazo C)
 
 
 FIJO = Condition("fijo")
@@ -66,6 +70,13 @@ CONDITIONS = {c.name: c for c in [
     # división reparte el territorio del padre.
     Condition("jerárquico/duda", 6, replay=True, divide="duda", tree=True),
     Condition("jerárquico/duda+congelar", 6, replay=True, divide="duda", tree=True, freeze_old=True),
+    # Agregadas el 2026-11-24 (ticket 16, brazo B): las mismas condiciones sobre los chunks de H-Net.
+    Condition("hnet/fijo+repetición", replay=True, hnet=True),
+    Condition("hnet/fractal/duda+salidas", 6, replay=True, divide="duda", merge="salidas", hnet=True),
+    # Agregadas el 2026-11-24 (ticket 16, brazo C, opción b): 24 expertos desde el inicio y 2 congelados por tarea,
+    # como el control con consolidación de la fase 2; 11 cierres congelan a lo sumo 22.
+    Condition("consolidación/uso", 24, replay=True, consolidate=2),
+    Condition("hnet/consolidación/uso", 24, replay=True, hnet=True, consolidate=2),
 ]}  # fmt: skip
 
 
@@ -103,11 +114,37 @@ def _calibration(tasks: list[str], seed: int, named: bool, evals: dict, device: 
     return encode(exs, device)[0]
 
 
+@torch.no_grad()
+def most_used(model, ids: torch.Tensor, k: int) -> list[set[int]]:
+    """Los k expertos de cada capa que el router más elige en `ids`, sin contar el PAD (`_most_used` de phase2)."""
+    rs = routers(model)
+    for r in rs:
+        r.record = True
+    model.eval()
+    model.model(input_ids=ids)
+    model.train()
+    valid = router_valid(model, ids)
+    out = [set(torch.bincount(r.last[2][valid].reshape(-1), minlength=r.num_experts).topk(k).indices.tolist())
+           for r in rs]  # fmt: skip
+    for r in rs:
+        r.record = False
+    return out
+
+
+def freeze(model, opt, frozen: list[list[int]]) -> None:
+    """Congela esas filas de expertos y router; repetir la llamada suma hooks con máscaras que ya cubren las viejas."""
+    for layer, rows in enumerate(frozen):
+        if rows:
+            experts, router = moe(model, layer)
+            for p in (experts.gate_up_proj, experts.down_proj, router.weight):
+                freeze_rows(opt, p, rows)
+
+
 def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000, ckpt: str | None = None,
         order: list[str] | None = None, **train_kw) -> dict:  # fmt: skip
     """Con `ckpt`, guarda cada 10.000 pasos y al cerrar cada tarea, y retoma desde ahí si el archivo existe.
     `order` reemplaza el orden de la semilla, por ejemplo en un piloto con menos tareas."""
-    model = build(cond.n_experts, seed=seed).to(device)
+    model = (build_hnet if cond.hnet else build)(cond.n_experts, seed=seed).to(device)
     if cond.tree:
         tree.install(model)
     rng, order = random.Random(seed), order or task_order(seed)
@@ -119,6 +156,10 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
     ll = Lifelong() if cond.lifelong else None
     buffer: dict[str, list[Example]] = {}
     R, steps, stalled, experts, learned, start, inner = [], [], [], [], [], 0, None
+    # P1b del ticket 16: fronteras de H-Net sobre 32 entradas fijas por tarea, comparadas al cerrar cada tarea
+    bnd_ids = encode([e for u in TASKS for e in evals[u][:32]], device)[0] if cond.hnet else None
+    bnd = {"cambio": [], "bytes_por_chunk": [], "previas": None}
+    frozen: list[list[int]] = [[] for _ in routers(model)]
     ck = read_state(ckpt, key)
     if ck is not None:  # un modelo que creció necesita sus capas del tamaño guardado antes de cargar
         st = ck["state"]
@@ -144,6 +185,10 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
             teacher.load_state_dict(st["maestro"])
             ll.teacher, ll.frozen = teacher.eval().requires_grad_(False), st["congeladas"]
             ll.refreeze(model, opt)
+        if cond.hnet:
+            bnd = st["fronteras"]
+        frozen = st.get("consolidados", frozen)  # los hooks del congelado no viajan en el checkpoint
+        freeze(model, opt, frozen)
         set_rng_state(rng, st["rng"])
     else:
         opt = adamw(model)
@@ -162,6 +207,7 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
             "maestro": teacher.state_dict() if teacher else None,
             "maestro_expertos": [r.num_experts for r in routers(teacher)] if teacher else None,
             "congeladas": ll.frozen if ll else [],
+            "fronteras": bnd, "consolidados": frozen,
         })  # fmt: skip
 
     for i in range(start, len(order)):
@@ -177,6 +223,10 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
                         **{"patience": 40, **train_kw})  # fmt: skip
         learned.append(accuracy(model, evals[t], device))
         n_steps = r.steps
+        if cond.consolidate and i < len(order) - 1:  # como phase2: el top-k puede repetir congelados viejos
+            top = most_used(model, _calibration([t], seed, named, evals, device), cond.consolidate)
+            frozen = [sorted(set(f) | s) for f, s in zip(frozen, top)]
+            freeze(model, opt, frozen)
         if mer:
             mer(model, opt, _calibration(order[: i + 1], seed, named, evals, device), task=t)
             if cond.heal:  # sin checkpoint: un corte acá retoma desde el cierre o el guardado anterior
@@ -187,6 +237,12 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
         steps.append(n_steps)
         stalled.append(r.stalled)
         experts.append([x.num_experts for x in routers(model)])
+        if cond.hnet:
+            b, real = boundaries(model, bnd_ids).cpu(), (bnd_ids != PAD).cpu()
+            prev = bnd["previas"]
+            bnd["cambio"].append(None if prev is None else round(float((b != prev)[real].float().mean()), 4))
+            bnd["bytes_por_chunk"].append(round(float(real.sum() / b.sum()), 3))
+            bnd["previas"] = b
         if cond.replay:
             held = {e.prompt for e in evals[t]}
             buffer[t] = [sample([t], rng, named, None, held) for _ in range(BUFFER)]
@@ -197,6 +253,7 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
             "especializacion": spec,
             "pasos": steps, "pasos_totales": sum(steps), "estancada": stalled, "expertos": experts, "aprendido": learned,
             "eventos_division": div.events if div else [], "eventos_fusion": mer.events if mer else [],
+            "fronteras_cambio": bnd["cambio"], "bytes_por_chunk": bnd["bytes_por_chunk"], "consolidados": frozen,
             **metrics(R, order, learned)}  # fmt: skip
 
 

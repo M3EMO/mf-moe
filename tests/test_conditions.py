@@ -2,6 +2,7 @@ import pytest
 
 import mf_moe.sequential as S
 from mf_moe.division import Divider
+from mf_moe.hnet import build_hnet
 from mf_moe.model import build
 
 KW = {"seed": 0, "named": True, "device": "cpu", "eval_n": 5, "batch": 8, "eval_every": 2, "patience": 2,
@@ -11,6 +12,7 @@ KW = {"seed": 0, "named": True, "device": "cpu", "eval_n": 5, "batch": 8, "eval_
 @pytest.fixture(autouse=True)
 def tiny(monkeypatch):
     monkeypatch.setattr(S, "build", lambda n, seed=0: build(n, seed=seed, d=64, layers=1))
+    monkeypatch.setattr(S, "build_hnet", lambda n, seed=0: build_hnet(n, seed=seed, d=64, main_layers=1))
     monkeypatch.setattr(S, "BUFFER", 3)
     monkeypatch.setattr(S, "CALIB", 2)
     # división frecuente para que crezca en pocos pasos
@@ -18,7 +20,10 @@ def tiny(monkeypatch):
 
 
 def test_fourteen_preregistered_conditions_two_merge_repairs_and_two_trees():
-    assert len(S.CONDITIONS) == 18 and S.CONDITIONS[S.PRINCIPAL.name] == S.PRINCIPAL
+    assert len(S.CONDITIONS) == 22 and S.CONDITIONS[S.PRINCIPAL.name] == S.PRINCIPAL
+    assert [c.name for c in S.CONDITIONS.values() if c.hnet] == [
+        "hnet/fijo+repetición", "hnet/fractal/duda+salidas", "hnet/consolidación/uso"]
+    assert [c.name for c in S.CONDITIONS.values() if c.consolidate] == ["consolidación/uso", "hnet/consolidación/uso"]
     assert [c.name for c in S.CONDITIONS.values() if c.merge_align] == ["fractal/duda+salidas, fusión alineada"]
     assert [c.name for c in S.CONDITIONS.values() if c.heal] == ["fractal/duda+salidas, con recuperación"]
     assert [c.name for c in S.CONDITIONS.values() if c.tree] == ["jerárquico/duda", "jerárquico/duda+congelar"]
@@ -31,10 +36,38 @@ def test_every_condition_runs_end_to_end(name):
     assert len(out["R"]) == 12 and len(out["expertos"]) == 12
     if cond.divide:
         assert out["eventos_division"] and max(out["expertos"][-1]) > 6
+    if cond.hnet:  # P1b del ticket 16: una medida de fronteras por tarea, la primera sin anterior
+        assert len(out["fronteras_cambio"]) == 12 and out["fronteras_cambio"][0] is None
+        assert all(0 <= c <= 1 for c in out["fronteras_cambio"][1:]) and min(out["bytes_por_chunk"]) >= 1
     if cond.lifelong:
         assert out["expertos"][-1] == [12]
     if not (cond.divide or cond.lifelong):
-        assert out["expertos"][-1] == [12] and not out["eventos_division"]
+        assert out["expertos"][-1] == [cond.n_experts] and not out["eventos_division"]
+    n_frozen = len(out["consolidados"][0])
+    assert (cond.consolidate <= n_frozen <= 11 * cond.consolidate) if cond.consolidate else n_frozen == 0
+
+
+def test_consolidation_freezes_the_most_used_experts():
+    import torch
+
+    from mf_moe.train import adamw
+
+    model = S.build(6)
+    opt = adamw(model)
+    ids = torch.randint(1, 256, (4, 16))
+    top = S.most_used(model, ids, 2)
+    assert len(top) == 1 and len(top[0]) == 2
+    S.freeze(model, opt, [sorted(top[0])])
+    experts, router = S.moe(model, 0)
+    params = (experts.gate_up_proj, experts.down_proj, router.weight)
+    before = [p.detach().clone() for p in params]
+    for _ in range(2):
+        model(input_ids=ids, labels=ids).loss.backward()
+        opt.step()
+        opt.zero_grad()
+    rows, rest = sorted(top[0]), sorted(set(range(6)) - top[0])
+    assert all(torch.equal(p[rows], b[rows]) for p, b in zip(params, before))
+    assert all(not torch.equal(p[rest], b[rest]) for p, b in zip(params, before))
 
 
 def test_checkpoint_restores_the_exact_state_of_a_grown_and_merged_model(tmp_path):
@@ -61,7 +94,7 @@ def test_checkpoint_restores_the_exact_state_of_a_grown_and_merged_model(tmp_pat
     assert opt2.state_dict()["state"].keys() == opt.state_dict()["state"].keys()
 
 
-@pytest.mark.parametrize("name", [S.PRINCIPAL.name, "lifelong-moe", "jerárquico/duda+congelar"])
+@pytest.mark.parametrize("name", [S.PRINCIPAL.name, "lifelong-moe", "jerárquico/duda+congelar", "consolidación/uso"])
 def test_resume_mid_task_restores_the_run_of_a_growing_model(name, monkeypatch, tmp_path):
     # Bit a bit no coincide: en CPU, grouped_mm elige kernel según la alineación de los tensores cargados,
     # y una fusión cerca del umbral puede cambiar de lado. Lo ya hecho antes del corte sí tiene que coincidir.

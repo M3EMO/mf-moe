@@ -24,7 +24,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mf_moe.model import PAD, moe, routers
+from mf_moe.model import moe, router_valid, routers
 
 SIGNALS = ("duda", "perdida", "ambas")
 
@@ -113,12 +113,12 @@ class Divider:
         # (corrida con recuperación, 2026-10-16: la división buscó un experto que ya no existía).
         if not self._acc or any(len(a["n"]) != r.num_experts for r, a in zip(routers(model), self._acc)):
             self._reset(model)
-        valid = (ids != PAD).reshape(-1)
+        valid = router_valid(model, ids)
         tok_loss = torch.full(ids.shape, float("nan"), device=ids.device)  # pérdida del token que predice cada posición
         mask = labels[:, 1:] != -100
         ce = F.cross_entropy(logits[:, :-1].float().transpose(1, 2), labels[:, 1:].clamp(min=0), reduction="none")
         tok_loss[:, :-1] = torch.where(mask, ce, float("nan"))
-        tok_loss = tok_loss.reshape(-1)
+        tok_loss = model.router_mean(tok_loss) if hasattr(model, "router_mean") else tok_loss.reshape(-1)
         for r, a in zip(routers(model), self._acc):
             hs, probs, idx = r.last
             ent = -(probs * probs.clamp_min(1e-12).log()).sum(-1)

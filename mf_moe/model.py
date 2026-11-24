@@ -121,5 +121,12 @@ def moe(model, layer: int):
     return m.experts, (m.gate if hasattr(m, "gate") else m.router)
 
 
+def router_valid(model, ids: torch.Tensor) -> torch.Tensor:
+    """Posiciones reales en el orden de `router.last` de la última pasada: bytes sin PAD, o en el brazo H-Net
+    los chunks con algún byte real (`hnet.HNet.router_valid`)."""
+    f = getattr(model, "router_valid", None)
+    return f(ids) if f else (ids != PAD).reshape(-1)
+
+
 def routers(model) -> list:
     return [moe(model, i)[1] for i in range(len(model.model.layers))]
