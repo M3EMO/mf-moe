@@ -18,6 +18,7 @@ brazo sobre bytes, y `model.router_valid` da las posiciones reales en el orden d
 
 from __future__ import annotations
 
+import copy
 import math
 
 import torch
@@ -139,6 +140,13 @@ class Body(nn.Module):
         for lin in (self.q, self.k):
             nn.init.eye_(lin.weight)
         self.last: dict = {}
+        self.frozen: nn.ModuleDict | None = None  # copia fija que decide las fronteras (`freeze_boundaries`)
+
+    def freeze_boundaries(self) -> None:
+        """Copia fija de embeddings, encoder, q y k: las fronteras dejan de moverse y el resto sigue entrenando.
+        La copia no ata los embeddings a la cabeza: los embeddings entrenables siguen atados."""
+        parts = {"embed": self.main.embed_tokens, "enc": self.enc, "q": self.q, "k": self.k}
+        self.frozen = copy.deepcopy(nn.ModuleDict(parts)).requires_grad_(False)
 
     @property
     def layers(self):
@@ -146,7 +154,12 @@ class Body(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, force_p: float | None = None, **_):
         h = self.enc(self.main.embed_tokens(input_ids))
-        cos = F.cosine_similarity(self.q(h[:, :-1]).float(), self.k(h[:, 1:]).float(), dim=-1)
+        hb, q, k = h, self.q, self.k
+        if self.frozen is not None:
+            with torch.no_grad():
+                f = self.frozen
+                hb, q, k = f["enc"](f["embed"](input_ids)), f["q"], f["k"]
+        cos = F.cosine_similarity(q(hb[:, :-1]).float(), k(hb[:, 1:]).float(), dim=-1)
         p = F.pad(((1 - cos) / 2).clamp(0, 1), (1, 0), value=1.0)
         if force_p is not None:  # para las pruebas: todas fronteras (1) o ninguna salvo la primera
             p = torch.full_like(p, force_p).index_fill(1, torch.tensor([0], device=p.device), 1.0)

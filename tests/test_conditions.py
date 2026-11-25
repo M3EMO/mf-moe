@@ -20,10 +20,12 @@ def tiny(monkeypatch):
 
 
 def test_fourteen_preregistered_conditions_two_merge_repairs_and_two_trees():
-    assert len(S.CONDITIONS) == 22 and S.CONDITIONS[S.PRINCIPAL.name] == S.PRINCIPAL
+    assert len(S.CONDITIONS) == 24 and S.CONDITIONS[S.PRINCIPAL.name] == S.PRINCIPAL
     assert [c.name for c in S.CONDITIONS.values() if c.hnet] == [
-        "hnet/fijo+repetición", "hnet/fractal/duda+salidas", "hnet/consolidación/uso"]
-    assert [c.name for c in S.CONDITIONS.values() if c.consolidate] == ["consolidación/uso", "hnet/consolidación/uso"]
+        "hnet/fijo+repetición", "hnet/fractal/duda+salidas", "hnet/consolidación/uso",
+        "hnet/fijo+repetición, chunker congelado"]
+    assert [c.name for c in S.CONDITIONS.values() if c.consolidate] == [
+        "consolidación/uso", "hnet/consolidación/uso", "consolidación/uso+reinicio"]
     assert [c.name for c in S.CONDITIONS.values() if c.merge_align] == ["fractal/duda+salidas, fusión alineada"]
     assert [c.name for c in S.CONDITIONS.values() if c.heal] == ["fractal/duda+salidas, con recuperación"]
     assert [c.name for c in S.CONDITIONS.values() if c.tree] == ["jerárquico/duda", "jerárquico/duda+congelar"]
@@ -39,12 +41,35 @@ def test_every_condition_runs_end_to_end(name):
     if cond.hnet:  # P1b del ticket 16: una medida de fronteras por tarea, la primera sin anterior
         assert len(out["fronteras_cambio"]) == 12 and out["fronteras_cambio"][0] is None
         assert all(0 <= c <= 1 for c in out["fronteras_cambio"][1:]) and min(out["bytes_por_chunk"]) >= 1
+    if cond.freeze_chunker:  # la copia fija se toma al cerrar la primera tarea: después nada se mueve
+        assert out["fronteras_cambio"][1:] == [0.0] * 11
     if cond.lifelong:
         assert out["expertos"][-1] == [12]
     if not (cond.divide or cond.lifelong):
         assert out["expertos"][-1] == [cond.n_experts] and not out["eventos_division"]
     n_frozen = len(out["consolidados"][0])
     assert (cond.consolidate <= n_frozen <= 11 * cond.consolidate) if cond.consolidate else n_frozen == 0
+    assert len(out["reinicios"]) == 11 * (cond.reset > 0)  # una capa en las pruebas, sin la última tarea
+    assert all(len(ev["expertos"]) == cond.reset for ev in out["reinicios"])
+
+
+def test_reset_never_touches_a_frozen_expert(monkeypatch):
+    frozen, seen = [[]], []
+    real_freeze, real_reinit = S.freeze, S.reinit
+
+    def freeze(model, opt, f):
+        frozen[0] = [list(x) for x in f]
+        real_freeze(model, opt, f)
+
+    def reinit(model, opt, layer, rows, std):
+        assert not set(rows) & set(frozen[0][layer]), (rows, frozen[0][layer])
+        seen.append(rows)
+        real_reinit(model, opt, layer, rows, std)
+
+    monkeypatch.setattr(S, "freeze", freeze)
+    monkeypatch.setattr(S, "reinit", reinit)
+    S.run(S.CONDITIONS["consolidación/uso+reinicio"], **KW)
+    assert len(seen) == 11
 
 
 def test_consolidation_freezes_the_most_used_experts():
@@ -68,6 +93,26 @@ def test_consolidation_freezes_the_most_used_experts():
     rows, rest = sorted(top[0]), sorted(set(range(6)) - top[0])
     assert all(torch.equal(p[rows], b[rows]) for p, b in zip(params, before))
     assert all(not torch.equal(p[rest], b[rest]) for p, b in zip(params, before))
+
+
+def test_reinit_draws_new_rows_and_clears_their_moments():
+    import torch
+
+    from mf_moe.train import adamw
+
+    model = S.build(6)
+    opt = adamw(model)
+    ids = torch.randint(1, 256, (4, 16))
+    model(input_ids=ids, labels=ids).loss.backward()
+    opt.step()
+    experts, router = S.moe(model, 0)
+    params = (experts.gate_up_proj, experts.down_proj, router.weight)
+    before = [p.detach().clone() for p in params]
+    S.reinit(model, opt, 0, [1, 4], 0.02)
+    for p, b in zip(params, before):
+        assert not torch.equal(p[[1, 4]], b[[1, 4]]) and torch.equal(p[[0, 2, 3, 5]], b[[0, 2, 3, 5]])
+        assert abs(p[[1, 4]].std().item() - 0.02) < 0.005
+        assert all(not v[[1, 4]].any() for v in opt.state[p].values() if v.dim())
 
 
 def test_checkpoint_restores_the_exact_state_of_a_grown_and_merged_model(tmp_path):
@@ -94,7 +139,8 @@ def test_checkpoint_restores_the_exact_state_of_a_grown_and_merged_model(tmp_pat
     assert opt2.state_dict()["state"].keys() == opt.state_dict()["state"].keys()
 
 
-@pytest.mark.parametrize("name", [S.PRINCIPAL.name, "lifelong-moe", "jerárquico/duda+congelar", "consolidación/uso"])
+@pytest.mark.parametrize("name", [S.PRINCIPAL.name, "lifelong-moe", "jerárquico/duda+congelar", "consolidación/uso",
+                                  "hnet/fijo+repetición, chunker congelado", "consolidación/uso+reinicio"])
 def test_resume_mid_task_restores_the_run_of_a_growing_model(name, monkeypatch, tmp_path):
     # Bit a bit no coincide: en CPU, grouped_mm elige kernel según la alineación de los tensores cargados,
     # y una fusión cerca del umbral puede cambiar de lado. Lo ya hecho antes del corte sí tiene que coincidir.

@@ -46,6 +46,8 @@ class Condition:
     tree: bool = False  # router en árbol y división por mitosis con partición (ticket 13)
     freeze_old: bool = False  # en la mitosis, la hija vieja queda congelada
     hnet: bool = False  # el MoE corre sobre los chunks dinámicos de H-Net, no sobre bytes (ticket 16)
+    freeze_chunker: bool = False  # al cerrar la primera tarea, una copia fija del chunker decide las fronteras
+    reset: int = 0  # al cerrar cada tarea reinicia los k expertos libres que menos eligió en las tareas aprendidas
     consolidate: int = 0  # al cerrar cada tarea congela los k expertos que más eligió en ella (ticket 16, brazo C)
 
 
@@ -77,6 +79,12 @@ CONDITIONS = {c.name: c for c in [
     # como el control con consolidación de la fase 2; 11 cierres congelan a lo sumo 22.
     Condition("consolidación/uso", 24, replay=True, consolidate=2),
     Condition("hnet/consolidación/uso", 24, replay=True, hnet=True, consolidate=2),
+    # Agregada el 2026-11-25 (ticket 16): el piloto mueve 23-32 % de las fronteras por tarea. Con el chunker fijo
+    # desde la segunda tarea, el contraste con hnet/fijo+repetición separa el olvido de la segmentación.
+    Condition("hnet/fijo+repetición, chunker congelado", replay=True, hnet=True, freeze_chunker=True),
+    # Agregada el 2026-11-25 (ticket 16): olvido elegido. Protege los 2 más usados en la tarea y libera los 2 menos
+    # usados en todas las aprendidas; el contraste con consolidación/uso mide si liberar acelera las tareas nuevas.
+    Condition("consolidación/uso+reinicio", 24, replay=True, consolidate=2, reset=2),
 ]}  # fmt: skip
 
 
@@ -115,8 +123,8 @@ def _calibration(tasks: list[str], seed: int, named: bool, evals: dict, device: 
 
 
 @torch.no_grad()
-def most_used(model, ids: torch.Tensor, k: int) -> list[set[int]]:
-    """Los k expertos de cada capa que el router más elige en `ids`, sin contar el PAD (`_most_used` de phase2)."""
+def usage(model, ids: torch.Tensor) -> list[torch.Tensor]:
+    """Cuántas veces el router de cada capa elige cada experto en `ids`, sin contar el PAD."""
     rs = routers(model)
     for r in rs:
         r.record = True
@@ -124,11 +132,26 @@ def most_used(model, ids: torch.Tensor, k: int) -> list[set[int]]:
     model.model(input_ids=ids)
     model.train()
     valid = router_valid(model, ids)
-    out = [set(torch.bincount(r.last[2][valid].reshape(-1), minlength=r.num_experts).topk(k).indices.tolist())
-           for r in rs]  # fmt: skip
+    out = [torch.bincount(r.last[2][valid].reshape(-1), minlength=r.num_experts) for r in rs]
     for r in rs:
         r.record = False
     return out
+
+
+def most_used(model, ids: torch.Tensor, k: int) -> list[set[int]]:
+    """Los k expertos de cada capa que el router más elige en `ids` (`_most_used` de phase2)."""
+    return [set(u.topk(k).indices.tolist()) for u in usage(model, ids)]
+
+
+@torch.no_grad()
+def reinit(model, opt, layer: int, rows: list[int], std: float) -> None:
+    """Pesos nuevos para esos expertos y su fila del router, con la escala de la inicialización, y momentos en cero."""
+    experts, router = moe(model, layer)
+    for p in (experts.gate_up_proj, experts.down_proj, router.weight):
+        p[rows] = torch.randn_like(p[rows]) * std
+        for v in opt.state.get(p, {}).values():
+            if torch.is_tensor(v) and v.dim():
+                v[rows] = 0
 
 
 def freeze(model, opt, frozen: list[list[int]]) -> None:
@@ -160,11 +183,14 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
     bnd_ids = encode([e for u in TASKS for e in evals[u][:32]], device)[0] if cond.hnet else None
     bnd = {"cambio": [], "bytes_por_chunk": [], "previas": None}
     frozen: list[list[int]] = [[] for _ in routers(model)]
+    resets: list[dict] = []
     ck = read_state(ckpt, key)
     if ck is not None:  # un modelo que creció necesita sus capas del tamaño guardado antes de cargar
         st = ck["state"]
         (tree.resize if cond.tree else resize)(model, st["expertos_por_capa"])
-        opt = adamw(model)
+        opt = adamw(model)  # antes de la copia fija: el optimizador guardado no la tiene
+        if cond.freeze_chunker and st["tarea"] >= 1:
+            model.model.freeze_boundaries()
         apply_state(ck, model, opt)
         if cond.tree:  # los hooks del congelado no viajan en el checkpoint
             for layer in range(len(routers(model))):
@@ -187,6 +213,7 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
             ll.refreeze(model, opt)
         if cond.hnet:
             bnd = st["fronteras"]
+        resets = st.get("reinicios", resets)
         frozen = st.get("consolidados", frozen)  # los hooks del congelado no viajan en el checkpoint
         freeze(model, opt, frozen)
         set_rng_state(rng, st["rng"])
@@ -207,7 +234,7 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
             "maestro": teacher.state_dict() if teacher else None,
             "maestro_expertos": [r.num_experts for r in routers(teacher)] if teacher else None,
             "congeladas": ll.frozen if ll else [],
-            "fronteras": bnd, "consolidados": frozen,
+            "fronteras": bnd, "consolidados": frozen, "reinicios": resets,
         })  # fmt: skip
 
     for i in range(start, len(order)):
@@ -222,11 +249,18 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
                         on_step=div, aux_loss=ll.aux_loss if ll else None,
                         **{"patience": 40, **train_kw})  # fmt: skip
         learned.append(accuracy(model, evals[t], device))
+        if cond.freeze_chunker and i == 0:
+            model.model.freeze_boundaries()
         n_steps = r.steps
         if cond.consolidate and i < len(order) - 1:  # como phase2: el top-k puede repetir congelados viejos
             top = most_used(model, _calibration([t], seed, named, evals, device), cond.consolidate)
             frozen = [sorted(set(f) | s) for f, s in zip(frozen, top)]
             freeze(model, opt, frozen)
+        if cond.reset and i < len(order) - 1:  # el uso de todas las tareas aprendidas: no libera lo de una vieja
+            for layer, u in enumerate(usage(model, _calibration(order[: i + 1], seed, named, evals, device))):
+                free = [e for e in u.argsort().tolist() if e not in frozen[layer]][: cond.reset]
+                reinit(model, opt, layer, free, model.config.initializer_range)
+                resets.append({"tarea": t, "capa": layer, "expertos": free, "uso": [int(u[e]) for e in free]})
         if mer:
             mer(model, opt, _calibration(order[: i + 1], seed, named, evals, device), task=t)
             if cond.heal:  # sin checkpoint: un corte acá retoma desde el cierre o el guardado anterior
@@ -254,6 +288,7 @@ def run(cond: Condition, seed: int, named: bool, device: str, eval_n: int = 1000
             "pasos": steps, "pasos_totales": sum(steps), "estancada": stalled, "expertos": experts, "aprendido": learned,
             "eventos_division": div.events if div else [], "eventos_fusion": mer.events if mer else [],
             "fronteras_cambio": bnd["cambio"], "bytes_por_chunk": bnd["bytes_por_chunk"], "consolidados": frozen,
+            "reinicios": resets,
             **metrics(R, order, learned)}  # fmt: skip
 
 
