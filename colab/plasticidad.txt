@@ -1,0 +1,4 @@
+sin reinicio|0|correr
+expertos al cierre|0|correr
+neuronas al cierre|0|correr
+neuronas por paso|0|correr
