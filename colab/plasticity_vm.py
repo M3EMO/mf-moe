@@ -21,7 +21,7 @@ if [ -s /content/rclone.conf ]; then
     timeout 1800 rclone copyto "$MFMOE_DRIVE/ckpt.pt" /content/ckpt.pt && echo "$R" > /content/ckpt.pt.step && echo "== checkpoint $R desde Drive" >> $L
   fi
 fi
-python -m mf_moe.plasticity /content/out "__COND__" __SEED__ /content/ckpt.pt __NAMED__ >> $L 2>&1 || { echo "FALLA plasticidad" >> $L; exit 1; }
+python -u -m mf_moe.plasticity /content/out "__COND__" __SEED__ /content/ckpt.pt __NAMED__ >> $L 2>&1 || { echo "FALLA plasticidad" >> $L; exit 1; }
 cp /content/out/result.json /content/result.json
 [ -n "${MFMOE_DRIVE:-}" ] && timeout 300 rclone purge "$MFMOE_DRIVE" > /dev/null 2>&1  # la corrida terminó: libera Drive
 echo "PLAST_FIN" >> $L

@@ -30,6 +30,7 @@ from mf_moe.train import adamw, encode, scores
 
 N_TASKS, STEPS, BATCH = 250, 1000, 128
 PROBE_EVERY, PROBE_STEPS, PROBE_EVAL = 10, 500, 100  # la sonda evalúa cada 100 pasos
+PROBE_C_STEPS = 2000  # la calibración dejó la sonda c en 0,035 a los 500 pasos en la tarea 10 (ticket 17)
 EVAL_N, FORGET_N, CALIB = 200, 20, 32  # ejemplos de evaluación por tarea, tareas viejas por medición, calibración
 N_EXPERTS, RESET_EXPERTS = 12, 2
 MATURITY, DECAY, DORMANT_TAU = 100, 0.99, 0.1  # continual backprop (Dohare 2024) y ReDo (Sokar 2023)
@@ -244,7 +245,8 @@ def train_steps(model, opt, t: CTask, n: int, rng: random.Random, device: str, u
 def probe(model, t: CTask, rng: random.Random, device: str) -> dict:
     """Plasticidad en una copia con AdamW nuevo, que se descarta: la sonda no cambia la corrida."""
     clone = copy.deepcopy(model)  # los hooks de NeuronUtility viajan, pero leen `mode`, que está en None
-    r = train_steps(clone, adamw(clone), t, PROBE_STEPS, rng, device, every=PROBE_EVAL)
+    steps = PROBE_C_STEPS if t.rule == PROBE_C else PROBE_STEPS
+    r = train_steps(clone, adamw(clone), t, steps, rng, device, every=PROBE_EVAL)
     del clone
     return {"sonda": t.name, **r}
 
@@ -368,11 +370,18 @@ def calibrate(seed: int, device: str, log=print, n_tasks: int = 10, cap: int = 5
 
 
 def main(out: str, cond: str, seed: str, ckpt: str | None = None, mode: str = "correr") -> None:
-    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar."""
+    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar|corto.
+    `corto` corre las primeras 10 tareas de la condición, sin referencia desde cero."""
     from pathlib import Path
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    res = calibrate(int(seed), device) if mode == "calibrar" else run(cond, int(seed), device, ckpt)
+    if mode == "calibrar":
+        res = calibrate(int(seed), device)
+    elif mode == "corto":
+        res = run(cond, int(seed), device, ckpt, n_tasks=10, reference=False)
+    else:
+        assert mode == "correr", mode
+        res = run(cond, int(seed), device, ckpt)
     res["meta"] = {"device": device, "gpu": torch.cuda.get_device_name() if device == "cuda" else None}
     Path(out).mkdir(parents=True, exist_ok=True)
     Path(out, "result.json").write_text(json.dumps(res, ensure_ascii=False))

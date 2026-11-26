@@ -63,19 +63,20 @@ def test_measure_y_rango():
 
 @pytest.mark.parametrize("cond", P.CONDITIONS)
 def test_run_y_resume(cond, tmp_path, monkeypatch):
-    for k, v in {"STEPS": 4, "BATCH": 8, "PROBE_EVERY": 2, "PROBE_STEPS": 2, "PROBE_EVAL": 1, "EVAL_N": 4,
-                 "FORGET_N": 2, "CALIB": 2, "MATURITY": 1}.items():  # fmt: skip
+    for k, v in {"STEPS": 4, "BATCH": 8, "PROBE_EVERY": 2, "PROBE_STEPS": 2, "PROBE_C_STEPS": 3, "PROBE_EVAL": 1,
+                 "EVAL_N": 4, "FORGET_N": 2, "CALIB": 2, "MATURITY": 1}.items():  # fmt: skip
         monkeypatch.setattr(P, k, v)
     ck = str(tmp_path / "ck.pt")
     res = P.run(cond, 0, "cpu", ck, n_tasks=4, log=lambda *_: None, reference=False, **TINY)
     assert len(res["final"]) == 4 and len(res["rango"]) == 4 and len(res["olvido"]) == 3
     assert len(res["sondas"]) == 6  # dos sondas en las tareas 0, 2 y 4
+    assert [len(x["curva"]) for x in res["sondas"][:2]] == [2, 3]  # la sonda c entrena más pasos
     again = P.run(cond, 0, "cpu", ck, n_tasks=4, log=lambda *_: None, reference=False, **TINY)
     assert len(again["sondas"]) == 6 and len(again["final"]) == 4  # el resume no repite sondas ni tareas
 
 
 def test_calibrate(monkeypatch):
-    for k, v in {"STEPS": 2, "BATCH": 4, "PROBE_STEPS": 1, "PROBE_EVAL": 1, "EVAL_N": 4, "FORGET_N": 1, "CALIB": 1,
+    for k, v in {"STEPS": 2, "BATCH": 4, "PROBE_STEPS": 1, "PROBE_C_STEPS": 1, "PROBE_EVAL": 1, "EVAL_N": 4, "FORGET_N": 1, "CALIB": 1,
                  "MATURITY": 1}.items():  # fmt: skip
         monkeypatch.setattr(P, k, v)
     monkeypatch.setattr(P, "train_steps", lambda *a, _f=P.train_steps, **k: _f(*a[:3], min(a[3], 2), *a[4:], **k))
