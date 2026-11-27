@@ -80,6 +80,13 @@ def test_diagnose(tmp_path, monkeypatch):
         assert [s["sonda"] for s in res["sondas"]] == ["primsuma", "cuenta", "unicas"]
         assert all(len(s["curva"]) == 2 and "grupos" in s["cambio"] for s in res["sondas"])
         assert (res["sondas"][0]["cambio"]["grupos"]["reiniciadas"]["neuronas"] > 0) == (cond != "nuevo")
+    ck2 = str(tmp_path / "ck2.pt")
+    P.run("expertos al cierre", 0, "cpu", ck2, n_tasks=3, log=lambda *_: None, reference=False, **TINY)
+    old = torch.load(ck2, weights_only=True)
+    old["state"]["age"].zero_()  # el código viejo no anotaba la edad
+    torch.save(old, ck2)
+    g = P.diagnose("expertos al cierre", 0, "cpu", ck2, log=lambda *_: None, **TINY)["sondas"][0]["cambio"]["grupos"]
+    assert abs(g["reiniciadas"]["neuronas"] - P.RESET_EXPERTS / 12) < 1e-3  # los dos expertos del último cierre
 
 
 def test_neuron_change_por_neurona():

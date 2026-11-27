@@ -10,20 +10,8 @@ resultado entra al paper "MoE fractal y el router como sensor de duda". El senso
 - Convenciones: @docs/claude/convenciones.md
 - Gotchas (leer bajo demanda): `docs/claude/gotchas.md`.
 - Research: vault global (`~/.claude/orchestration/vault/`, tag `vigia`), nunca en este repo.
-
-## Instrumentos de investigación
-
-La meta es investigar algo nuevo. Antes de diseñar un experimento o una sonda, buscá huecos con los dos instrumentos.
-
-- Alien propone combinaciones nuevas y Lacuna comprueba si alguien ya las hizo.
-- Lacuna es el MCP `lacuna-research`, un mapa de papers de ML. Empezá por `search_lacuna` y citá la URL canónica.
-- Alien es `alien-space-of-science`, instalado en `~/.cache/alien-space`, con sus resultados en `resultados/`.
-- Alien combina átomos de ideas y puntúa coherencia y no disponibilidad, sin LLM.
-- Alien corre en CPU: un trabajo a la vez. Su paso opcional con LiteLLM gasta API y pide permiso.
-- Antes de buscar, leé las notas previas del vault con `mmorch_recall` o en `vault/research/`.
-- Un resultado leído solo en el resumen de Lacuna lleva confianza media en la nota.
 - Checkpoints y resultados pesados van al Google Drive del usuario; en el repo, solo resúmenes.
-
+- Instrumentos de investigación (Lacuna, Alien): `~/Proyectos/CLAUDE.md`.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
 ## Beads Issue Tracker

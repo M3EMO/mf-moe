@@ -418,12 +418,16 @@ def diagnose(cond: str, seed: int, device: str, ckpt: str | None = None, log=pri
     order = sequence(seed)[0]
     model = build(N_EXPERTS, seed=seed, **kw).to(device)
     util = NeuronUtility(model)
+    opt = adamw(model)
     if cond != "nuevo":
         ck = read_state(ckpt, f"plasticidad/{cond}/semilla{seed}/{N_TASKS}")
         assert ck is not None and ck["state"]["tarea"] == N_TASKS, ckpt
-        util.age.copy_(apply_state(ck, model, adamw(model))["age"])
+        util.age.copy_(apply_state(ck, model, opt)["age"])
     if not util.age.any():
         util.age.fill_(STEPS)  # shortcut: corridas anteriores al 2026-11-27 no contaban la edad fuera de continual backprop
+        if cond == "expertos al cierre":  # el último cierre dejó en cero los momentos de los expertos nuevos
+            for layer, ex in enumerate(util.experts):
+                util.age[layer, opt.state[ex.gate_up_proj]["exp_avg"].flatten(1).abs().sum(1) == 0] = 0
     groups = neuron_groups(util, model, order, f"grupos-diag-{seed}")
     res = {"modelo": cond, "semilla": seed, "sondas": []}
     for name in (PROBE_C, *LETTER_RULES):
