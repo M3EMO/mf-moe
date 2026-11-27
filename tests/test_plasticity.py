@@ -61,6 +61,39 @@ def test_measure_y_rango():
     assert len(r) == 2 and all(1 <= x <= 64 for x in r)
 
 
+def test_reglas_de_letras():
+    assert P.cuenta("cefcchce") == "11123142" and P.unicas("cefcchce") == "cefh"
+    t = P.CTask("unicas", P.DIGITS, "unicas")
+    ex = P.example(t, random.Random(0))
+    body = ex.prompt.removeprefix("unicas: ").removesuffix(" =")
+    assert len(body) == P.LETTER_LEN and set(body) <= set(P.LETTERS) and ex.answer == P.unicas(body) + P.EOS
+
+
+def test_diagnose(tmp_path, monkeypatch):
+    for k, v in {"N_TASKS": 3, "STEPS": 2, "BATCH": 4, "PROBE_EVERY": 3, "PROBE_STEPS": 1, "PROBE_C_STEPS": 2,
+                 "PROBE_EVAL": 1, "EVAL_N": 2, "FORGET_N": 1, "CALIB": 1, "MATURITY": 1}.items():  # fmt: skip
+        monkeypatch.setattr(P, k, v)
+    ck = str(tmp_path / "ck.pt")
+    P.run("neuronas por paso", 0, "cpu", ck, n_tasks=3, log=lambda *_: None, reference=False, **TINY)
+    for cond, path in (("neuronas por paso", ck), ("nuevo", None)):
+        res = P.diagnose(cond, 0, "cpu", path, log=lambda *_: None, **TINY)
+        assert [s["sonda"] for s in res["sondas"]] == ["primsuma", "cuenta", "unicas"]
+        assert all(len(s["curva"]) == 2 and "grupos" in s["cambio"] for s in res["sondas"])
+        assert (res["sondas"][0]["cambio"]["grupos"]["reiniciadas"]["neuronas"] > 0) == (cond != "nuevo")
+
+
+def test_neuron_change_por_neurona():
+    model = build(12, seed=0, **TINY)
+    experts = [moe(model, i)[0] for i in range(2)]
+    before = [(e.gate_up_proj.detach().float().clone(), e.down_proj.detach().float().clone()) for e in experts]
+    assert P.neuron_change(experts, before).abs().sum() == 0
+    with torch.no_grad():
+        experts[1].gate_up_proj[3, 64 + 7] += 1.0  # la fila up de la neurona 7 del experto 3
+        experts[0].down_proj[2, :, 5] += 1.0
+    ch = P.neuron_change(experts, before)
+    assert ch.shape == (2, 12, 64) and set(map(tuple, ch.nonzero().tolist())) == {(1, 3, 7), (0, 2, 5)}
+
+
 @pytest.mark.parametrize("cond", P.CONDITIONS)
 def test_run_y_resume(cond, tmp_path, monkeypatch):
     for k, v in {"STEPS": 4, "BATCH": 8, "PROBE_EVERY": 2, "PROBE_STEPS": 2, "PROBE_C_STEPS": 3, "PROBE_EVAL": 1,
@@ -71,6 +104,10 @@ def test_run_y_resume(cond, tmp_path, monkeypatch):
     assert len(res["final"]) == 4 and len(res["rango"]) == 4 and len(res["olvido"]) == 3
     assert len(res["sondas"]) == 6  # dos sondas en las tareas 0, 2 y 4
     assert [len(x["curva"]) for x in res["sondas"][:2]] == [2, 3]  # la sonda c entrena más pasos
+    assert "cambio" not in res["sondas"][0]  # antes de la primera tarea no hay grupos
+    g = res["sondas"][2]["cambio"]["grupos"]
+    assert abs(sum(v["neuronas"] for v in g.values()) - 1) < 1e-3 and abs(sum(v["cambio"] for v in g.values()) - 1) < 1e-3
+    assert (g["reiniciadas"]["neuronas"] > 0) == (cond != "sin reinicio")
     again = P.run(cond, 0, "cpu", ck, n_tasks=4, log=lambda *_: None, reference=False, **TINY)
     assert len(again["sondas"]) == 6 and len(again["final"]) == 4  # el resume no repite sondas ni tareas
 

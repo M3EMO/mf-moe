@@ -38,6 +38,21 @@ DIGITS = "0123456789"
 PROBE_B = "mod.s"  # `mod` con el cifrado reservado
 PROBE_C = "primsuma"
 PRIMES = [p for p in range(2, 100) if all(p % q for q in range(2, p))]
+LETTERS, LETTER_LEN = "cefhjk", 8  # ningún nombre de la fila usa estas letras: la entrada no comparte símbolos
+
+
+def cuenta(s: str) -> str:
+    """Dígito i: cuántas veces apareció la letra i hasta la posición i. Letras a dígitos, sin aritmética de la fila."""
+    return "".join(str(s[: i + 1].count(c)) for i, c in enumerate(s))
+
+
+def unicas(s: str) -> str:
+    """Las letras sin repetir, en el orden de su primera aparición. Letras a letras: la fila nunca respondió letras."""
+    return "".join(dict.fromkeys(s))
+
+
+LETTER_RULES = {"cuenta": cuenta, "unicas": unicas}
+LONG_PROBES = {PROBE_C, *LETTER_RULES}  # las sondas de reglas nuevas entrenan PROBE_C_STEPS
 
 
 def primsuma(o: list[str]) -> str:
@@ -75,6 +90,9 @@ def example(t: CTask, rng: random.Random) -> Example:
     if t.rule == PROBE_C:
         ops = [_number(rng, 10)]
         base = Example(t.rule, " ".join(ops) + " =", primsuma(ops) + EOS)
+    elif t.rule in LETTER_RULES:
+        s = "".join(rng.choice(LETTERS) for _ in range(LETTER_LEN))
+        base = Example(t.rule, s + " =", LETTER_RULES[t.rule](s) + EOS)
     else:
         base = make_example(t.rule, rng, False)
     return Example(t.name, f"{t.name}: {base.prompt}", base.answer.translate(str.maketrans(DIGITS, t.perm)))
@@ -242,13 +260,53 @@ def train_steps(model, opt, t: CTask, n: int, rng: random.Random, device: str, u
     return {"seg": time.perf_counter() - t0, "curva": curve}
 
 
-def probe(model, t: CTask, rng: random.Random, device: str) -> dict:
-    """Plasticidad en una copia con AdamW nuevo, que se descarta: la sonda no cambia la corrida."""
+def neuron_groups(util: NeuronUtility, model, learned: list[CTask], key: str) -> dict[str, torch.Tensor] | None:
+    """Grupos excluyentes [capa, experto, neurona] sobre las tareas aprendidas: reiniciadas en la última tarea,
+    dormidas (ReDo), alta utilidad (cuartil superior de su capa) y el resto. None antes de la primera tarea."""
+    if not learned:
+        return None
+    device = str(util.u.device)
+    util.measure(model, calibration_ids(model, learned, random.Random(key), device))  # rng propio: la fila no cambia
+    a = util.act_sum / util.act_n[..., None].clamp(min=1)
+    dorm = a / a.flatten(1).mean(1).clamp(min=1e-12)[:, None, None] <= DORMANT_TAU
+    high = util.mean_u >= util.mean_u.flatten(1).quantile(0.75, dim=1)[:, None, None]
+    recent = util.age < STEPS
+    return {"reiniciadas": recent, "dormidas": dorm & ~recent, "alta": high & ~recent & ~dorm,
+            "resto": ~(recent | dorm | high)}  # fmt: skip
+
+
+@torch.no_grad()
+def neuron_change(experts, before) -> torch.Tensor:
+    """Norma del cambio de cada neurona [capa, experto, neurona]: sus filas gate y up y su columna down."""
+    out = []
+    for ex, (gu, dn) in zip(experts, before):
+        i = ex.intermediate_dim
+        d_gu = (ex.gate_up_proj.float() - gu).pow(2).sum(-1)
+        out.append((d_gu[:, :i] + d_gu[:, i:] + (ex.down_proj.float() - dn).pow(2).sum(1)).sqrt())
+    return torch.stack(out)
+
+
+def probe(model, t: CTask, rng: random.Random, device: str, groups: dict[str, torch.Tensor] | None = None) -> dict:
+    """Plasticidad en una copia con AdamW nuevo, que se descarta: la sonda no cambia la corrida. Con `groups`,
+    mide qué parte del cambio de las neuronas cae en cada grupo a mitad de la sonda, cuando la curva sigue baja."""
     clone = copy.deepcopy(model)  # los hooks de NeuronUtility viajan, pero leen `mode`, que está en None
-    steps = PROBE_C_STEPS if t.rule == PROBE_C else PROBE_STEPS
-    r = train_steps(clone, adamw(clone), t, steps, rng, device, every=PROBE_EVAL)
+    steps = PROBE_C_STEPS if t.rule in LONG_PROBES else PROBE_STEPS
+    half, opt = max(steps // 2 // PROBE_EVAL * PROBE_EVAL, 1), adamw(clone)  # múltiplo de PROBE_EVAL: la curva no cambia
+    experts = [moe(clone, i)[0] for i in range(len(clone.model.layers))]
+    before = [(e.gate_up_proj.detach().float().clone(), e.down_proj.detach().float().clone()) for e in experts] if groups else None
+    r = train_steps(clone, opt, t, half, rng, device, every=PROBE_EVAL)
+    out = {"sonda": t.name, **r}
+    if groups:
+        ch = neuron_change(experts, before)
+        del before
+        total = ch.sum().clamp(min=1e-12)
+        out["cambio"] = {"paso": half, "grupos": {k: {"neuronas": round(float(m.float().mean()), 4),
+                                                      "cambio": round(float(ch[m].sum() / total), 4)}
+                                                  for k, m in groups.items()}}  # fmt: skip
+    r = train_steps(clone, opt, t, steps - half, rng, device, every=PROBE_EVAL)
+    out["curva"], out["seg"] = out["curva"] + r["curva"], out["seg"] + r["seg"]
     del clone
-    return {"sonda": t.name, **r}
+    return out
 
 
 def calibration_ids(model, learned: list[CTask], rng: random.Random, device: str) -> torch.Tensor:
@@ -307,7 +365,8 @@ def run(cond: str, seed: int, device: str, ckpt: str | None = None, n_tasks: int
     for i in range(st["tarea"], len(order) + 1):
         if i % PROBE_EVERY == 0 and not (ck is not None and i == start):
             t0 = time.perf_counter()
-            st["sondas"] += [{"tarea": i, **probe(model, p, random.Random(f"sonda-{seed}-{i}-{p.name}"), device)}
+            groups = neuron_groups(util, model, order[:i], f"grupos-{seed}-{i}")
+            st["sondas"] += [{"tarea": i, **probe(model, p, random.Random(f"sonda-{seed}-{i}-{p.name}"), device, groups)}
                              for p in (pb, pc)]  # fmt: skip
             old = order[:i]
             sample = random.Random(f"olvido-{seed}-{i}").sample(old, min(FORGET_N, len(old)))
@@ -321,6 +380,8 @@ def run(cond: str, seed: int, device: str, ckpt: str | None = None, n_tasks: int
             break
         t = order[i]
         r = train_steps(model, opt, t, STEPS, rng, device, util, cbp=cond == "neuronas por paso")
+        if cond != "neuronas por paso":
+            util.age += STEPS  # continual backprop ya la cuenta por paso; las sondas leen la edad en todas
         st["seg"]["entrenar"] += r["seg"]
         st["seg"]["pasos"] += STEPS
         t0 = time.perf_counter()
@@ -331,7 +392,9 @@ def run(cond: str, seed: int, device: str, ckpt: str | None = None, n_tasks: int
         st["rango"].append(rank_features(model, ids))
         if cond == "expertos al cierre":
             for layer, u in enumerate(usage(model, ids)):
-                reinit(model, opt, layer, u.argsort()[:RESET_EXPERTS].tolist(), std)
+                low = u.argsort()[:RESET_EXPERTS].tolist()
+                reinit(model, opt, layer, low, std)
+                util.age[layer, low] = 0
             st["reinicios"] += RESET_EXPERTS * len(util.experts)
         elif cond == "neuronas al cierre":
             k = RESET_EXPERTS * util.experts[0].intermediate_dim
@@ -345,6 +408,29 @@ def run(cond: str, seed: int, device: str, ckpt: str | None = None, n_tasks: int
         st["reinicios"] = None  # el bucle no cuenta los reinicios por paso; la tasa fija el presupuesto
     return {"condicion": cond, "semilla": seed, "orden": [t.name for t in order], "cifrados": [t.perm for t in order],
             "sonda_b": pb.perm, **{k: v for k, v in st.items() if k != "tarea"}}  # fmt: skip
+
+
+def diagnose(cond: str, seed: int, device: str, ckpt: str | None = None, log=print, **kw) -> dict:
+    """Sondas `primsuma`, `cuenta` y `unicas` con la medida por grupo, sobre el checkpoint final de una corrida o
+    sobre un modelo nuevo (`cond` = "nuevo"). Los grupos se miden sobre la fila entera en los dos casos.
+    Separa interferencia (la red entrenada tarda solo en reglas que se parecen a las viejas) de pérdida general."""
+    assert cond == "nuevo" or cond in CONDITIONS, cond
+    order = sequence(seed)[0]
+    model = build(N_EXPERTS, seed=seed, **kw).to(device)
+    util = NeuronUtility(model)
+    if cond != "nuevo":
+        ck = read_state(ckpt, f"plasticidad/{cond}/semilla{seed}/{N_TASKS}")
+        assert ck is not None and ck["state"]["tarea"] == N_TASKS, ckpt
+        util.age.copy_(apply_state(ck, model, adamw(model))["age"])
+    if not util.age.any():
+        util.age.fill_(STEPS)  # shortcut: corridas anteriores al 2026-11-27 no contaban la edad fuera de continual backprop
+    groups = neuron_groups(util, model, order, f"grupos-diag-{seed}")
+    res = {"modelo": cond, "semilla": seed, "sondas": []}
+    for name in (PROBE_C, *LETTER_RULES):
+        s = probe(model, CTask(name, DIGITS, name), random.Random(f"diag-{seed}-{name}"), device, groups)
+        res["sondas"].append(s)
+        log(json.dumps({"sonda": name, "area": round(sum(s["curva"]) / len(s["curva"]), 3), "cambio": s["cambio"]}))
+    return res
 
 
 def calibrate(seed: int, device: str, log=print, n_tasks: int = 10, cap: int = 5000, **kw) -> dict:
@@ -370,13 +456,16 @@ def calibrate(seed: int, device: str, log=print, n_tasks: int = 10, cap: int = 5
 
 
 def main(out: str, cond: str, seed: str, ckpt: str | None = None, mode: str = "correr") -> None:
-    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar|corto.
-    `corto` corre las primeras 10 tareas de la condición, sin referencia desde cero."""
+    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar|corto|diagnostico.
+    `corto` corre las primeras 10 tareas de la condición, sin referencia desde cero. `diagnostico` corre las sondas
+    nuevas sobre el checkpoint de la tarea 250; la condición "nuevo" las corre sobre un modelo sin entrenar."""
     from pathlib import Path
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if mode == "calibrar":
         res = calibrate(int(seed), device)
+    elif mode == "diagnostico":
+        res = diagnose(cond, int(seed), device, ckpt)
     elif mode == "corto":
         res = run(cond, int(seed), device, ckpt, n_tasks=10, reference=False)
     else:

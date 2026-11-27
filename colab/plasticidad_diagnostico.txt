@@ -1,0 +1,3 @@
+nuevo|0|diagnostico
+sin reinicio|0|diagnostico
+neuronas por paso|0|diagnostico
