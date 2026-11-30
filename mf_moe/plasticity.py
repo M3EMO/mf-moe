@@ -460,8 +460,8 @@ def calibrate(seed: int, device: str, log=print, n_tasks: int = 10, cap: int = 5
 
 
 def main(out: str, cond: str, seed: str, ckpt: str | None = None, mode: str = "correr") -> None:
-    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar|corto|diagnostico.
-    `corto` corre las primeras 10 tareas de la condición, sin referencia desde cero. `diagnostico` corre las sondas
+    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar|corto|cien|diagnostico.
+    `corto` y `cien` corren las primeras 10 o 100 tareas de la condición, sin referencia desde cero. `diagnostico` corre las sondas
     nuevas sobre el checkpoint de la tarea 250; la condición "nuevo" las corre sobre un modelo sin entrenar."""
     from pathlib import Path
 
@@ -472,6 +472,8 @@ def main(out: str, cond: str, seed: str, ckpt: str | None = None, mode: str = "c
         res = diagnose(cond, int(seed), device, ckpt)
     elif mode == "corto":
         res = run(cond, int(seed), device, ckpt, n_tasks=10, reference=False)
+    elif mode == "cien":
+        res = run(cond, int(seed), device, ckpt, n_tasks=100, reference=False)
     else:
         assert mode == "correr", mode
         res = run(cond, int(seed), device, ckpt)
