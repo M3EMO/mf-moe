@@ -119,6 +119,29 @@ def test_run_y_resume(cond, tmp_path, monkeypatch):
     assert len(again["sondas"]) == 6 and len(again["final"]) == 4  # el resume no repite sondas ni tareas
 
 
+@pytest.mark.parametrize("cond", ["expertos al cierre, capas altas", "expertos al cierre, capas con peso"])
+def test_reinicio_por_capas(cond, monkeypatch):
+    for k, v in {"STEPS": 4, "BATCH": 8, "PROBE_EVERY": 10, "EVAL_N": 4, "CALIB": 2, "MATURITY": 1}.items():
+        monkeypatch.setattr(P, k, v)
+    kw = {"d": 64, "layers": 4}
+    model, opts, masks = P.build(P.N_EXPERTS, seed=0, **kw), [], []
+    monkeypatch.setattr(P, "build", lambda *a, **k: model)  # la corrida usa este modelo: se puede mirar al final
+    monkeypatch.setattr(P, "adamw", lambda m, _f=P.adamw: opts.append(_f(m)) or opts[-1])
+
+    def stats(m, ids, last, _f=P.route_stats):  # la capa 0 ignora a sus reiniciados; las demás les dan peso
+        masks.append([int(x.sum()) for x in last])
+        return [{**s, "peso_r": 0.0 if i == 0 else 0.5} for i, s in enumerate(_f(m, ids, last))]
+
+    monkeypatch.setattr(P, "route_stats", stats)
+    res = P.run(cond, 0, "cpu", n_tasks=2, log=lambda *_: None, reference=False, **kw)
+    assert res["reinicios"] == 2 * P.RESET_EXPERTS * 3 and res["capas"] == [[1, 2, 3]] * 2  # capas altas de 4: 1 a 3
+    zeroed = [int((opts[0].state[ly.mlp.experts.gate_up_proj]["exp_avg"].flatten(1).abs().sum(1) == 0).sum())
+              for ly in model.model.layers]  # el último cierre deja en cero los momentos de los reiniciados
+    assert zeroed == [0] + [P.RESET_EXPERTS] * 3
+    if cond.endswith("capas con peso"):  # 1.er cierre: todos tienen la misma edad; 2.º: los últimos reiniciados
+        assert masks == [[P.N_EXPERTS] * 4, [P.N_EXPERTS] + [P.RESET_EXPERTS] * 3]
+
+
 def test_calibrate(monkeypatch):
     for k, v in {"STEPS": 2, "BATCH": 4, "PROBE_STEPS": 1, "PROBE_C_STEPS": 1, "PROBE_EVAL": 1, "EVAL_N": 4, "FORGET_N": 1, "CALIB": 1,
                  "MATURITY": 1}.items():  # fmt: skip
@@ -127,3 +150,16 @@ def test_calibrate(monkeypatch):
     res = P.calibrate(0, "cpu", log=lambda *_: None, n_tasks=2, cap=500, **TINY)
     assert len(res["aprender"]) == 3 and {"suma", "primsuma"} <= set(res["aprender"])
     assert len(res["corrida"]["final"]) == 2
+
+
+def test_mechanism(tmp_path, monkeypatch):
+    for k, v in {"STEPS": 4, "BATCH": 4, "PROBE_EVERY": 3, "PROBE_STEPS": 1, "PROBE_C_STEPS": 1, "PROBE_EVAL": 1,
+                 "EVAL_N": 2, "FORGET_N": 1, "CALIB": 2}.items():  # fmt: skip
+        monkeypatch.setattr(P, k, v)
+    ck = str(tmp_path / "ck.pt")
+    P.run("expertos al cierre", 0, "cpu", ck, n_tasks=3, log=lambda *_: None, reference=False, **TINY)
+    res = P.mechanism("expertos al cierre", 0, "cpu", ck, n_tasks=3, every=2, log=lambda *_: None, **TINY)
+    assert res["tarea"] == 3 and res["nombre"] == P.sequence(0)[0][3].name
+    assert [c["paso"] for c in res["curva"]] == [0, 2, 4] and all(len(r) == P.RESET_EXPERTS for r in res["reiniciados"])
+    assert all(0 <= x["lugares"] <= 1 for c in res["curva"] for x in c["capas"])
+    assert len(res["cambio_reiniciados"]) == 2 and all(0 <= s <= 1 for s in res["cambio_reiniciados"])

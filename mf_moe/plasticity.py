@@ -22,7 +22,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from mf_moe.model import build, moe, routers
+from mf_moe.model import build, moe, router_valid, routers
 from mf_moe.resume import apply_state, read_state, rng_state, save_state, set_rng_state
 from mf_moe.sequential import reinit, usage
 from mf_moe.tasks import EOS, TASKS, Example, _number, make_example
@@ -318,7 +318,23 @@ def calibration_ids(model, learned: list[CTask], rng: random.Random, device: str
     return encode(exs, device)[0]
 
 
-CONDITIONS = ("sin reinicio", "expertos al cierre", "neuronas al cierre", "neuronas por paso")
+CONDITIONS = ("sin reinicio", "expertos al cierre", "neuronas al cierre", "neuronas por paso",
+              "expertos al cierre, capas altas", "expertos al cierre, capas con peso")  # fmt: skip
+LIVE_WEIGHT = 0.05  # ticket 18: el peso de gate casi nulo de los reiniciados va de 0,000 a 0,028; el menor sano, 0,079
+
+
+def reset_layers(cond: str, model, util: NeuronUtility, ids: torch.Tensor) -> list[int]:
+    """Capas que reinician expertos al cierre. Las capas altas son las capas 3 a 7 de 8 (ticket 18, semilla 2).
+    Las capas con peso son las capas donde el router da a los últimos reiniciados un peso de gate de LIVE_WEIGHT o más:
+    reiniciar donde el router los ignora borra expertos sin sumar plasticidad (ticket 18, semillas 2 a 4)."""
+    n = len(util.experts)
+    if cond.endswith("capas altas"):
+        return list(range(n * 3 // 8, n))
+    if cond.endswith("capas con peso"):
+        # shortcut: una capa salteada sigue midiendo a los mismos reiniciados y puede quedar salteada para siempre
+        last = [a[:, 0] == a[:, 0].min() for a in util.age]  # los últimos reiniciados de cada capa tienen la edad menor
+        return [layer for layer, s in enumerate(route_stats(model, ids, last)) if (s["peso_r"] or 0) >= LIVE_WEIGHT]
+    return list(range(n))
 
 
 def run(cond: str, seed: int, device: str, ckpt: str | None = None, n_tasks: int = N_TASKS, log=print,
@@ -390,12 +406,15 @@ def run(cond: str, seed: int, device: str, ckpt: str | None = None, n_tasks: int
         util.measure(model, ids)
         st["dormidas"].append(util.dormant())
         st["rango"].append(rank_features(model, ids))
-        if cond == "expertos al cierre":
+        if cond.startswith("expertos al cierre"):
+            layers = reset_layers(cond, model, util, ids)
             for layer, u in enumerate(usage(model, ids)):
-                low = u.argsort()[:RESET_EXPERTS].tolist()
-                reinit(model, opt, layer, low, std)
-                util.age[layer, low] = 0
-            st["reinicios"] += RESET_EXPERTS * len(util.experts)
+                if layer in layers:
+                    low = u.argsort()[:RESET_EXPERTS].tolist()
+                    reinit(model, opt, layer, low, std)
+                    util.age[layer, low] = 0
+            st["reinicios"] += RESET_EXPERTS * len(layers)
+            st.setdefault("capas", []).append(layers)  # setdefault: los checkpoints viejos no traen la clave
         elif cond == "neuronas al cierre":
             k = RESET_EXPERTS * util.experts[0].intermediate_dim
             for layer in range(len(util.experts)):
@@ -437,6 +456,58 @@ def diagnose(cond: str, seed: int, device: str, ckpt: str | None = None, log=pri
     return res
 
 
+@torch.no_grad()
+def route_stats(model, ids: torch.Tensor, reset: list[torch.Tensor]) -> list[dict]:
+    """Por capa: parte de los lugares del top-k que toman los expertos `reset` (máscara [expertos]), su peso medio
+    de gate contra el de los demás, y su sesgo medio contra el de los demás."""
+    rs = routers(model)
+    for r in rs:
+        r.record = True
+    model.eval()
+    model.model(input_ids=ids)
+    model.train()
+    valid, out = router_valid(model, ids), []
+    for layer, r in enumerate(rs):
+        _, probs, idx = r.last
+        probs, idx = probs[valid], idx[valid]
+        w, m = probs.gather(-1, idx), reset[layer][idx]
+        out.append({"lugares": round(float(m.float().mean()), 4), "peso_r": round(float(w[m].mean()), 4) if m.any() else None,
+                    "peso_otros": round(float(w[~m].mean()), 4), "sesgo_r": round(float(r.bias[reset[layer]].mean()), 4),
+                    "sesgo_otros": round(float(r.bias[~reset[layer]].mean()), 4)})  # fmt: skip
+        r.record = False
+    return out
+
+
+def mechanism(cond: str, seed: int, device: str, ckpt: str, n_tasks: int = 100, every: int = 50, log=print, **kw) -> dict:
+    """Ticket 18, P1: desde el checkpoint de la tarea i (el cierre de la tarea i - 1 ya reinició), entrena la tarea i
+    y mide cada `every` pasos qué lugares del top-k, qué peso y qué sesgo tienen los expertos reiniciados. Al final
+    mide qué parte del cambio de neuronas cae en ellos. Separa un router que no los elige de uno que los pesa poco."""
+    assert cond == "expertos al cierre", cond
+    model = build(N_EXPERTS, seed=seed, **kw).to(device)
+    opt = adamw(model)
+    ck = read_state(ckpt, f"plasticidad/{cond}/semilla{seed}/{n_tasks}")
+    assert ck is not None, ckpt
+    apply_state(ck, model, opt)
+    i = ck["state"]["tarea"]
+    t = sequence(seed)[0][i]  # la fila de 250 empieza igual que la de 100
+    experts = [moe(model, layer)[0] for layer in range(len(model.model.layers))]
+    reset = [opt.state[ex.gate_up_proj]["exp_avg"].flatten(1).abs().sum(1) == 0 for ex in experts]  # momentos en cero
+    assert all(int(m.sum()) == RESET_EXPERTS for m in reset), [int(m.sum()) for m in reset]
+    ids = calibration_ids(model, [t], random.Random(f"mec-{seed}"), device)
+    before = [(e.gate_up_proj.detach().float().clone(), e.down_proj.detach().float().clone()) for e in experts]
+    rng, curve = random.Random(f"mec-{seed}-{i}"), [{"paso": 0, "capas": route_stats(model, ids, reset)}]
+    for step in range(every, STEPS + 1, every):
+        train_steps(model, opt, t, every, rng, device)
+        curve.append({"paso": step, "capas": route_stats(model, ids, reset)})
+        log(json.dumps({"paso": step, "lugares": [c["lugares"] for c in curve[-1]["capas"]]}))
+    ch = neuron_change(experts, before)
+    share = [round(float(ch[layer][m].sum() / ch[layer].sum().clamp(min=1e-12)), 4) for layer, m in enumerate(reset)]
+    log(json.dumps({"cambio_reiniciados": share}))
+    return {"condicion": cond, "semilla": seed, "tarea": i, "nombre": t.name, "final": acc(model, t, device),
+            "reiniciados": [m.nonzero().flatten().tolist() for m in reset], "curva": curve, "cambio_reiniciados": share,
+            "parte_justa": RESET_EXPERTS / N_EXPERTS}  # fmt: skip
+
+
 def calibrate(seed: int, device: str, log=print, n_tasks: int = 10, cap: int = 5000, **kw) -> dict:
     """La prueba que no entró en la CPU (2026-11-26) y la calibración de costo: pasos hasta el 88 % de `suma`, `suma`
     cifrada y `primsuma` desde cero, y 10 tareas de la condición más cara, con sus sondas."""
@@ -460,9 +531,10 @@ def calibrate(seed: int, device: str, log=print, n_tasks: int = 10, cap: int = 5
 
 
 def main(out: str, cond: str, seed: str, ckpt: str | None = None, mode: str = "correr") -> None:
-    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar|corto|cien|diagnostico.
+    """Uso (VM con GPU): python -m mf_moe.plasticity OUT_DIR CONDICION SEMILLA CHECKPOINT correr|calibrar|corto|cien|diagnostico|mecanismo.
     `corto` y `cien` corren las primeras 10 o 100 tareas de la condición, sin referencia desde cero. `diagnostico` corre las sondas
-    nuevas sobre el checkpoint de la tarea 250; la condición "nuevo" las corre sobre un modelo sin entrenar."""
+    nuevas sobre el checkpoint de la tarea 250; la condición "nuevo" las corre sobre un modelo sin entrenar. `mecanismo`
+    mide el ruteo a los expertos reiniciados desde un checkpoint de `cien` (ticket 18)."""
     from pathlib import Path
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -470,6 +542,8 @@ def main(out: str, cond: str, seed: str, ckpt: str | None = None, mode: str = "c
         res = calibrate(int(seed), device)
     elif mode == "diagnostico":
         res = diagnose(cond, int(seed), device, ckpt)
+    elif mode == "mecanismo":
+        res = mechanism(cond, int(seed), device, ckpt)
     elif mode == "corto":
         res = run(cond, int(seed), device, ckpt, n_tasks=10, reference=False)
     elif mode == "cien":
